@@ -36,6 +36,7 @@ role = "master"
 master_replid = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
 master_repl_offset = 0
 replica_offset = 0
+config = {"dir": "", "dbfilename": ""}
 
 
 def parse_command(data):
@@ -440,6 +441,18 @@ def handle_wait(conn, args):
     return None
 
 
+def handle_config(args):
+    if len(args) < 3 or args[1].upper() != b"GET":
+        return err("only CONFIG GET is supported")
+    items = []
+    for name in args[2:]:
+        key = name.decode().lower()
+        if key in config:
+            items.append(name)
+            items.append(config[key].encode())
+    return array(items)
+
+
 HANDLERS = {
     b"PING": handle_ping,
     b"ECHO": handle_echo,
@@ -452,6 +465,7 @@ HANDLERS = {
     b"LPOP": handle_lpop,
     b"INCR": handle_incr,
     b"INFO": handle_info,
+    b"CONFIG": handle_config,
 }
 
 
@@ -576,6 +590,8 @@ def parse_options():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--replicaof", type=str, default=None)
+    parser.add_argument("--dir", type=str, default="")
+    parser.add_argument("--dbfilename", type=str, default="")
     return parser.parse_args()
 
 
@@ -620,6 +636,8 @@ def connect_to_master(master_address, replica_port):
 def main():
     global role
     options = parse_options()
+    config["dir"] = options.dir
+    config["dbfilename"] = options.dbfilename
     if options.replicaof is not None:
         role = "slave"
     server = socket.create_server((HOST, options.port))
