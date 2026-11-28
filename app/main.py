@@ -3,6 +3,7 @@ import selectors
 import socket
 import time
 import traceback
+import os
 
 
 HOST = "localhost"
@@ -453,6 +454,63 @@ def handle_config(args):
     return array(items)
 
 
+def read_size(data, pos):
+    first = data[pos]
+    kind = first >> 6
+    if kind == 0:
+        return first & 0x3F, pos + 1
+    if kind == 1:
+        return ((first & 0x3F) << 8) | data[pos + 1], pos + 2
+    if kind == 2:
+        return int.from_bytes(data[pos + 1:pos + 5], "big"), pos + 5
+    raise ValueError("unsupported size encoding")
+
+
+def read_string(data, pos):
+    first = data[pos]
+    if first >> 6 == 3:
+        kind = first & 0x3F
+        if kind == 0:
+            return str(int.from_bytes(data[pos + 1:pos + 2], "little", signed=True)).encode(), pos + 2
+        if kind == 1:
+            return str(int.from_bytes(data[pos + 1:pos + 3], "little", signed=True)).encode(), pos + 3
+        if kind == 2:
+            return str(int.from_bytes(data[pos + 1:pos + 5], "little", signed=True)).encode(), pos + 5
+        raise ValueError("unsupported string encoding")
+    length, pos = read_size(data, pos)
+    return data[pos:pos + length], pos + length
+
+
+def load_rdb(path):
+    if not os.path.isfile(path):
+        return
+    with open(path, "rb") as f:
+        data = f.read()
+    pos = 9
+    while pos < len(data):
+        marker = data[pos]
+        if marker == 0xFA:
+            _, pos = read_string(data, pos + 1)
+            _, pos = read_string(data, pos)
+        elif marker == 0xFE:
+            _, pos = read_size(data, pos + 1)
+        elif marker == 0xFB:
+            _, pos = read_size(data, pos + 1)
+            _, pos = read_size(data, pos)
+        elif marker == 0x00:
+            key, pos = read_string(data, pos + 1)
+            value, pos = read_string(data, pos)
+            notebook[key] = (value, None)
+        else:
+            break
+
+
+def handle_keys(args):
+    if len(args) != 2:
+        return wrong_args("keys")
+    return array(list(notebook.keys()))
+
+
 HANDLERS = {
     b"PING": handle_ping,
     b"ECHO": handle_echo,
@@ -466,6 +524,7 @@ HANDLERS = {
     b"INCR": handle_incr,
     b"INFO": handle_info,
     b"CONFIG": handle_config,
+    b"KEYS": handle_keys,
 }
 
 
@@ -638,6 +697,8 @@ def main():
     options = parse_options()
     config["dir"] = options.dir
     config["dbfilename"] = options.dbfilename
+    if config["dbfilename"]:
+        load_rdb(os.path.join(config["dir"], config["dbfilename"]))
     if options.replicaof is not None:
         role = "slave"
     server = socket.create_server((HOST, options.port))
