@@ -18,6 +18,7 @@ EMPTY_RDB = bytes.fromhex(
     "65c000fff06e3bfec0ff5aa2"
 )
 WRITE_COMMANDS = {b"SET", b"INCR", b"RPUSH", b"LPUSH", b"LPOP"}
+SUBSCRIBED_ALLOWED = {b"SUBSCRIBE", b"UNSUBSCRIBE", b"PSUBSCRIBE", b"PUNSUBSCRIBE", b"PING", b"QUIT", b"RESET"}
 
 
 sel = selectors.DefaultSelector()
@@ -31,6 +32,7 @@ buffers = {}
 replicas = []
 replica_acks = {}
 wait_requests = []
+subs = {}
 
 
 role = "master"
@@ -520,6 +522,51 @@ def handle_keys(args):
     return array([k for k, (_, d) in notebook.items() if d is None or now <= d])
 
 
+def sub_reply(kind, channel, count):
+    return b"*3\r\n" + bulk_str(kind) + bulk_str(channel) + integer(count)
+
+
+def handle_subscribe(conn, args):
+    if len(args) < 2:
+        return wrong_args("subscribe")
+    channels = subs.setdefault(conn, set())
+    reply = b""
+    for channel in args[1:]:
+        channels.add(channel)
+        reply += sub_reply(b"subscribe", channel, len(channels))
+    return reply
+
+
+def handle_unsubscribe(conn, args):
+    channels = subs.get(conn, set())
+    names = args[1:] or list(channels)
+    if not names:
+        return b"*3\r\n" + bulk_str(b"unsubscribe") + NULL + integer(0)
+    reply = b""
+    for name in names:
+        channels.discard(name)
+        reply += sub_reply(b"unsubscribe", name, len(channels))
+    if not channels:
+        subs.pop(conn, None)
+    return reply
+
+
+def handle_publish(args):
+    if len(args) != 3:
+        return wrong_args("publish")
+    channel, message = args[1], args[2]
+    payload = b"*3\r\n" + bulk_str(b"message") + bulk_str(channel) + bulk_str(message)
+    count = 0
+    for client, channels in list(subs.items()):
+        if channel in channels:
+            try:
+                client.sendall(payload)
+            except OSError:
+                continue
+            count += 1
+    return integer(count)
+
+
 HANDLERS = {
     b"PING": handle_ping,
     b"ECHO": handle_echo,
@@ -534,6 +581,7 @@ HANDLERS = {
     b"INFO": handle_info,
     b"CONFIG": handle_config,
     b"KEYS": handle_keys,
+    b"PUBLISH": handle_publish,
 }
 
 
@@ -560,6 +608,17 @@ def execute(conn, args):
 
 def dispatch(conn, args):
     command = args[0].upper()
+    if subs.get(conn) and command not in SUBSCRIBED_ALLOWED:
+        return err(
+            f"Can't execute '{command.decode().lower()}': only (P|S)SUBSCRIBE / "
+            "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+        )
+    if command == b"SUBSCRIBE":
+        return handle_subscribe(conn, args)
+    if command == b"UNSUBSCRIBE":
+        return handle_unsubscribe(conn, args)
+    if command == b"PING" and subs.get(conn):
+        return array([b"pong", b""])
     if command == b"MULTI":
         return handle_multi(conn, args)
     if command == b"EXEC":
@@ -621,6 +680,7 @@ def drop_client(conn):
     watched.pop(conn, None)
     buffers.pop(conn, None)
     replica_acks.pop(conn, None)
+    subs.pop(conn, None)
     wait_requests[:] = [r for r in wait_requests if r[0] is not conn]
     if conn in replicas:
         replicas.remove(conn)
