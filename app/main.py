@@ -487,6 +487,7 @@ def load_rdb(path):
     with open(path, "rb") as f:
         data = f.read()
     pos = 9
+    deadline = None
     while pos < len(data):
         marker = data[pos]
         if marker == 0xFA:
@@ -497,10 +498,17 @@ def load_rdb(path):
         elif marker == 0xFB:
             _, pos = read_size(data, pos + 1)
             _, pos = read_size(data, pos)
+        elif marker == 0xFC:
+            deadline = int.from_bytes(data[pos + 1:pos + 9], "little") / 1000
+            pos += 9
+        elif marker == 0xFD:
+            deadline = int.from_bytes(data[pos + 1:pos + 5], "little")
+            pos += 5
         elif marker == 0x00:
             key, pos = read_string(data, pos + 1)
             value, pos = read_string(data, pos)
-            notebook[key] = (value, None)
+            notebook[key] = (value, deadline)
+            deadline = None
         else:
             break
 
@@ -508,7 +516,8 @@ def load_rdb(path):
 def handle_keys(args):
     if len(args) != 2:
         return wrong_args("keys")
-    return array(list(notebook.keys()))
+    now = time.time()
+    return array([k for k, (_, d) in notebook.items() if d is None or now <= d])
 
 
 HANDLERS = {
