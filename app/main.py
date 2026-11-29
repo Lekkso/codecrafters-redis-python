@@ -17,7 +17,7 @@ EMPTY_RDB = bytes.fromhex(
     "c040fa056374696d65c26d08bc65fa08757365642d6d656dc2b0c41000fa08616f662d626173"
     "65c000fff06e3bfec0ff5aa2"
 )
-WRITE_COMMANDS = {b"SET", b"INCR", b"RPUSH", b"LPUSH", b"LPOP"}
+WRITE_COMMANDS = {b"SET", b"INCR", b"RPUSH", b"LPUSH", b"LPOP", b"ZADD", b"ZREM"}
 SUBSCRIBED_ALLOWED = {b"SUBSCRIBE", b"UNSUBSCRIBE", b"PSUBSCRIBE", b"PUNSUBSCRIBE", b"PING", b"QUIT", b"RESET"}
 
 
@@ -33,6 +33,7 @@ replicas = []
 replica_acks = {}
 wait_requests = []
 subs = {}
+zsets = {}
 
 
 role = "master"
@@ -567,6 +568,94 @@ def handle_publish(args):
     return integer(count)
 
 
+def sorted_members(key):
+    members = zsets.get(key, {})
+    return sorted(members, key=lambda m: (members[m], m))
+
+
+def format_score(score):
+    if score == int(score) and abs(score) < 1e17:
+        return str(int(score)).encode()
+    return repr(score).encode()
+
+
+def handle_zadd(args):
+    if len(args) < 4 or len(args) % 2 != 0:
+        return wrong_args("zadd")
+    key = args[1]
+    pairs = []
+    try:
+        for i in range(2, len(args), 2):
+            pairs.append((float(args[i]), args[i + 1]))
+    except ValueError:
+        return err("value is not a valid float")
+    members = zsets.setdefault(key, {})
+    added = 0
+    for score, member in pairs:
+        if member not in members:
+            added += 1
+        members[member] = score
+    touch(key)
+    return integer(added)
+
+
+def handle_zrank(args):
+    if len(args) != 3:
+        return wrong_args("zrank")
+    order = sorted_members(args[1])
+    if args[2] not in order:
+        return NULL
+    return integer(order.index(args[2]))
+
+
+def handle_zrange(args):
+    if len(args) != 4:
+        return wrong_args("zrange")
+    order = sorted_members(args[1])
+    length = len(order)
+    start = int(args[2])
+    end = int(args[3])
+    if start < 0:
+        start = max(0, start + length)
+    if end < 0:
+        end += length
+        if end < 0:
+            return array([])
+    return array(order[start:end + 1])
+
+
+def handle_zcard(args):
+    if len(args) != 2:
+        return wrong_args("zcard")
+    return integer(len(zsets.get(args[1], {})))
+
+
+def handle_zscore(args):
+    if len(args) != 3:
+        return wrong_args("zscore")
+    score = zsets.get(args[1], {}).get(args[2])
+    if score is None:
+        return NULL
+    return bulk_str(format_score(score))
+
+
+def handle_zrem(args):
+    if len(args) < 3:
+        return wrong_args("zrem")
+    key = args[1]
+    members = zsets.get(key, {})
+    removed = 0
+    for member in args[2:]:
+        if member in members:
+            del members[member]
+            removed += 1
+    if not members:
+        zsets.pop(key, None)
+    if removed:
+        touch(key)
+    return integer(removed)
+
+
 HANDLERS = {
     b"PING": handle_ping,
     b"ECHO": handle_echo,
@@ -582,6 +671,12 @@ HANDLERS = {
     b"CONFIG": handle_config,
     b"KEYS": handle_keys,
     b"PUBLISH": handle_publish,
+    b"ZADD": handle_zadd,
+    b"ZRANK": handle_zrank,
+    b"ZRANGE": handle_zrange,
+    b"ZCARD": handle_zcard,
+    b"ZSCORE": handle_zscore,
+    b"ZREM": handle_zrem,
 }
 
 
