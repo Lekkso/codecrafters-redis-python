@@ -13,6 +13,7 @@ It works with the standard `redis-cli`.
 | Connection | `PING`, `ECHO` |
 | Strings | `SET` (with `EX` / `PX`), `GET`, `INCR` |
 | Lists | `RPUSH`, `LPUSH`, `LRANGE`, `LLEN`, `LPOP` (with optional count), `BLPOP` |
+| Sorted sets | `ZADD`, `ZRANK`, `ZRANGE`, `ZCARD`, `ZSCORE`, `ZREM` |
 | Transactions | `MULTI`, `EXEC`, `DISCARD` |
 | Optimistic locking | `WATCH`, `UNWATCH` |
 | Replication | `INFO`, `REPLCONF`, `PSYNC`, `WAIT` |
@@ -25,10 +26,11 @@ Details worth knowing:
 
 - **Expiry:** keys set with `EX` (seconds) or `PX` (milliseconds) expire lazily, checked when the key is read. `INCR` treats an expired key as missing.
 - **`LRANGE`** supports negative indices, like Redis.
+- **Sorted sets:** members are ordered by score, and members with equal scores by name. `ZRANGE` takes start and stop indices, including negative ones.
 - **`BLPOP`** blocks the client until an element arrives or the timeout passes. A timeout of `0` waits forever. Waiting clients are served in FIFO order.
 - **Transactions:** commands sent after `MULTI` are queued per connection and answered with `QUEUED`. `EXEC` runs them in order and returns all replies as one array. `DISCARD` throws the queue away.
 - **Optimistic locking:** `WATCH` records the version of each watched key. If any of them is modified before `EXEC`, even if it is set back to its old value, `EXEC` aborts and returns a null array. Watches are cleared by `EXEC`, `DISCARD` and `UNWATCH`, and `WATCH` inside `MULTI` is rejected.
-- **Replication:** start a server with `--replicaof` and it connects to the master, completes the handshake (`PING`, `REPLCONF`, `PSYNC`), receives the RDB snapshot, and then applies the stream of write commands the master propagates. The master forwards `SET`, `INCR`, `RPUSH`, `LPUSH` and `LPOP`. Replicas never reply to the master except for `REPLCONF GETACK`, and they count the bytes they process so offsets can be compared. `WAIT` asks replicas to acknowledge their offset and replies with how many caught up before the timeout.
+- **Replication:** start a server with `--replicaof` and it connects to the master, completes the handshake (`PING`, `REPLCONF`, `PSYNC`), receives the RDB snapshot, and then applies the stream of write commands the master propagates. The master forwards `SET`, `INCR`, `RPUSH`, `LPUSH`, `LPOP`, `ZADD` and `ZREM`. Replicas never reply to the master except for `REPLCONF GETACK`, and they count the bytes they process so offsets can be compared. `WAIT` asks replicas to acknowledge their offset and replies with how many caught up before the timeout.
 - **RDB loading:** on startup the server reads the file at `--dir` / `--dbfilename` (a missing file means an empty database). String keys and values are loaded, including keys with second or millisecond expiry timestamps.
 - **Pub/Sub:** a client with active subscriptions is in subscribed mode and may only run subscription commands and `PING` (which replies with `["pong", ""]`). `PUBLISH` pushes the message straight to every subscriber and returns how many received it.
 - **Errors** are returned as proper RESP errors (wrong arity, non-integer values, `EXEC without MULTI`, etc.).
@@ -47,7 +49,7 @@ The server is a single-threaded event loop built on Python's `selectors` module.
 8. A replica registers its connection to the master with the selector as well, and runs the commands it receives through the same code path, without sending replies.
 9. A client that disconnects is cleaned up in one place (`drop_client`): its buffer, transaction, watches, subscriptions, parked `BLPOP` and `WAIT` entries and replica registration are removed before the socket closes. Unexpected errors inside a callback are logged and do not take the server down.
 
-Everything lives in memory in plain dicts. Strings are stored as `(value, expiry_deadline)` tuples and lists as Python lists.
+Everything lives in memory in plain dicts. Strings are stored as `(value, expiry_deadline)` tuples lists as Python lists, and sorted sets as member-to-score dicts that are sorted when read.
 
 ## Running it
 
@@ -96,7 +98,8 @@ This is a learning project, and these are the gaps I know about:
 
 - **`sendall` on non-blocking sockets** is not handled for very large replies or clients that vanish mid-write.
 - **`BLPOP` takes a single key.** Inside `MULTI` on an empty list, `EXEC` parks the client and also returns an error, where Redis returns a null array immediately. Elements handed to a waiting `BLPOP` client are not propagated to replicas.
-- **No type checking between strings and lists.** There is no `WRONGTYPE` error, and the two live in separate dicts.
+- **No type checking between strings, lists and sorted sets.** There is no `WRONGTYPE` error, and each type lives in its own dict.
+- **Sorted sets** are re-sorted on every `ZRANK` and `ZRANGE` (real Redis uses a skip list). `ZADD` options such as `NX` / `XX` and `ZRANGE ... WITHSCORES` are not supported.
 - **Expiry is lazy only.** Expired keys that are never read again stay in memory, and expiry does not count as a modification for `WATCH`.
 - **Empty lists are not removed** after their last element is popped.
 - **Replication** supports full resynchronisation only, with an empty RDB snapshot. There is no partial resync after a replica reconnects.
@@ -120,7 +123,7 @@ CodeCrafters extensions, in the order the challenge lists them:
 - [x] Replication
 - [x] RDB persistence
 - [x] Pub/Sub
-- [ ] Sorted sets
+- [x] Sorted sets
 - [ ] Authentication
 - [ ] Streams
 
